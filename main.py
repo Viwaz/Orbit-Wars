@@ -1,25 +1,44 @@
 """
-Orbit Wars v1 agent.
+Orbit Wars v2 agent.
 
-This baseline is intentionally simple and explainable:
+This version extends the baseline with arrival-based target timing:
 - keep a defense reserve on each owned planet
 - prefer neutral expansion over risky enemy attacks
-- score targets by production, required ships, and distance
+- predict target position and ships at fleet arrival
 - avoid over-committing by tracking planned launches per target
 """
 
 import math
+from dataclasses import dataclass
 from typing import Dict, Iterable, List
 
-from kaggle_environments.envs.orbit_wars.orbit_wars import Planet
+try:
+    from kaggle_environments.envs.orbit_wars.orbit_wars import Planet
+except ModuleNotFoundError:
+    @dataclass
+    class Planet:
+        id: int
+        owner: int
+        x: float
+        y: float
+        radius: float
+        ships: int
+        production: int
+
+BOARD_CENTER_X = 50.0
+BOARD_CENTER_Y = 50.0
 
 
 def _distance(a: Planet, b: Planet) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
+def _angle_to_point(source_x: float, source_y: float, target_x: float, target_y: float) -> float:
+    return math.atan2(target_y - source_y, target_x - source_x)
+
+
 def _angle(a: Planet, b: Planet) -> float:
-    return math.atan2(b.y - a.y, b.x - a.x)
+    return _angle_to_point(a.x, a.y, b.x, b.y)
 
 
 def _enemy_planets(planets: Iterable[Planet], player: int) -> List[Planet]:
@@ -39,13 +58,52 @@ def _defense_reserve(planet: Planet, enemy_planets: List[Planet]) -> int:
     return reserve
 
 
+def _angular_velocity(obs) -> float:
+    raw_value = obs.get("angular_velocity", 0.0) if isinstance(obs, dict) else getattr(obs, "angular_velocity", 0.0)
+    return float(raw_value or 0.0)
+
+
+def _travel_time(source: Planet, target: Planet) -> float:
+    return _distance(source, target)
+
+
+def _orbital_radius(planet: Planet) -> float:
+    return math.hypot(planet.x - BOARD_CENTER_X, planet.y - BOARD_CENTER_Y)
+
+
+def _is_orbiting(planet: Planet) -> bool:
+    orbital_radius = _orbital_radius(planet)
+    return orbital_radius > 0 and orbital_radius + planet.radius < BOARD_CENTER_X
+
+
+def _predict_target_position(target: Planet, eta: float, angular_velocity: float) -> tuple[float, float]:
+    if not _is_orbiting(target) or angular_velocity == 0.0:
+        return target.x, target.y
+
+    orbital_radius = _orbital_radius(target)
+    current_angle = math.atan2(target.y - BOARD_CENTER_Y, target.x - BOARD_CENTER_X)
+    future_angle = current_angle + (angular_velocity * eta)
+    predicted_x = BOARD_CENTER_X + (orbital_radius * math.cos(future_angle))
+    predicted_y = BOARD_CENTER_Y + (orbital_radius * math.sin(future_angle))
+    return predicted_x, predicted_y
+
+
+def _predict_target_ships(target: Planet, eta: float) -> int:
+    if target.owner == -1:
+        return int(target.ships)
+
+    return int(math.ceil(target.ships + (target.production * eta)))
+
+
 def _target_score(
     source: Planet,
     target: Planet,
+    predicted_x: float,
+    predicted_y: float,
     ships_needed: int,
     is_neutral: bool,
 ) -> float:
-    distance = _distance(source, target)
+    distance = math.hypot(predicted_x - source.x, predicted_y - source.y)
     efficiency = target.production / max(ships_needed, 1)
     neutral_bonus = 8.0 if is_neutral else -3.0
     capture_bonus = 2.5 if ships_needed <= source.ships * 0.35 else 0.0
@@ -55,6 +113,7 @@ def _target_score(
 def agent(obs):
     player = obs.get("player", 0) if isinstance(obs, dict) else obs.player
     raw_planets = obs.get("planets", []) if isinstance(obs, dict) else obs.planets
+    angular_velocity = _angular_velocity(obs)
 
     planets = [Planet(*planet) for planet in raw_planets]
     my_planets = [planet for planet in planets if planet.owner == player]
@@ -76,32 +135,37 @@ def agent(obs):
         best_target = None
         best_score = float("-inf")
         best_ships = 0
+        best_angle = 0.0
 
         for target in targets:
             already_planned = planned_ships.get(target.id, 0)
-            ships_needed = int(target.ships + 1 - already_planned)
+            eta = _travel_time(source, target)
+            predicted_x, predicted_y = _predict_target_position(target, eta, angular_velocity)
+            predicted_ships = _predict_target_ships(target, eta)
+            ships_needed = int(predicted_ships + 1 - already_planned)
             if ships_needed <= 0 or ships_needed > available:
                 continue
 
             is_neutral = target.owner == -1
             if not is_neutral:
-                close_enough = _distance(source, target) <= 22
+                close_enough = eta <= 22
                 weak_enough = ships_needed <= max(10, int(available * 0.55))
                 if not (close_enough and weak_enough):
                     continue
 
-            score = _target_score(source, target, ships_needed, is_neutral)
+            score = _target_score(source, target, predicted_x, predicted_y, ships_needed, is_neutral)
             if score > best_score or (
                 math.isclose(score, best_score) and best_target is not None and target.id < best_target.id
             ):
                 best_target = target
                 best_score = score
                 best_ships = ships_needed
+                best_angle = _angle_to_point(source.x, source.y, predicted_x, predicted_y)
 
         if best_target is None:
             continue
 
-        moves.append([source.id, _angle(source, best_target), best_ships])
+        moves.append([source.id, best_angle, best_ships])
         planned_ships[best_target.id] = planned_ships.get(best_target.id, 0) + best_ships
 
     return moves
