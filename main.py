@@ -1,11 +1,10 @@
 """
-Orbit Wars v3.2 agent.
+Orbit Wars v3.3 agent.
 
-This version keeps the v2 rebuild defensive core and adds:
-- keep a defense reserve on each owned planet
-- increase reserve on planets under visible pressure
-- punish weak nearby enemy planets more aggressively
-- relax reserves only for clearly favorable attack windows
+This version keeps the v3.2 defensive core and adds:
+- lighter reserves during the 4-player opening when planets are safe
+- stronger early neutral tempo in multiplayer games
+- delayed aggression in crowded openings unless an enemy punish is very cheap
 - predict target position and ships at fleet arrival
 - avoid over-committing by tracking planned launches per target
 """
@@ -34,6 +33,7 @@ SHIP_SPEED_ESTIMATE = 6.0
 FLEET_ETA_TOLERANCE = 1.5
 THREAT_HORIZON = 8.0
 MIN_POST_ATTACK_GARRISON = 8
+OPENING_STEPS_4P = 90
 
 
 @dataclass
@@ -231,21 +231,42 @@ def _defense_reserve(
     return reserve
 
 
+def _player_count(planets: List[Planet]) -> int:
+    owners = {planet.owner for planet in planets if planet.owner >= 0}
+    return len(owners)
+
+
+def _is_four_player_opening(obs, planets: List[Planet]) -> bool:
+    step = obs.get("step", 0) if isinstance(obs, dict) else getattr(obs, "step", 0)
+    return _player_count(planets) >= 4 and step <= OPENING_STEPS_4P
+
+
+def _opening_reserve_adjustment(
+    reserve: int,
+    threatened: bool,
+    is_four_player_opening: bool,
+) -> int:
+    if threatened or not is_four_player_opening:
+        return reserve
+    return max(MIN_POST_ATTACK_GARRISON, reserve - 4)
+
+
 def _attack_window(
     source: Planet,
     target: Planet,
     available: int,
     ships_needed: int,
     threatened: bool,
+    is_four_player_opening: bool,
 ) -> bool:
     if threatened or target.owner == -1:
         return False
 
     eta = _travel_time(source, target)
-    if eta > 18:
+    if eta > (12 if is_four_player_opening else 18):
         return False
 
-    if ships_needed > max(12, int(available * 0.72)):
+    if ships_needed > max(10 if is_four_player_opening else 12, int(available * (0.55 if is_four_player_opening else 0.72))):
         return False
 
     return target.production >= 3 or ships_needed <= max(6, int(available * 0.45))
@@ -257,8 +278,16 @@ def _reserve_with_attack_window(
     base_reserve: int,
     threatened: bool,
     ships_needed: int,
+    is_four_player_opening: bool,
 ) -> int:
-    if not _attack_window(source, target, int(source.ships - base_reserve), ships_needed, threatened):
+    if not _attack_window(
+        source,
+        target,
+        int(source.ships - base_reserve),
+        ships_needed,
+        threatened,
+        is_four_player_opening,
+    ):
         return base_reserve
 
     relaxed_reserve = max(MIN_POST_ATTACK_GARRISON, base_reserve - 4)
@@ -294,6 +323,7 @@ def _target_score(
     is_neutral: bool,
     available: int,
     threatened: bool,
+    is_four_player_opening: bool,
 ) -> float:
     distance = math.hypot(predicted_x - source.x, predicted_y - source.y)
     efficiency = target.production / max(ships_needed, 1)
@@ -303,12 +333,18 @@ def _target_score(
 
     if not is_neutral:
         weak_now = ships_needed <= max(8, int(available * 0.4))
-        if _attack_window(source, target, available, ships_needed, threatened):
+        if _attack_window(source, target, available, ships_needed, threatened, is_four_player_opening):
             score += 10.0
         if weak_now:
             score += 4.0
+        if is_four_player_opening:
+            score -= 6.0
     else:
         score -= 1.5
+        if is_four_player_opening:
+            score += 6.5
+            if ships_needed <= max(8, int(available * 0.45)):
+                score += 3.0
 
     return score
 
@@ -333,12 +369,14 @@ def agent(obs):
         return moves
 
     threat_profiles = _evaluate_threats(my_planets, enemy_planets, friendly_fleets, enemy_fleets, angular_velocity)
+    four_player_opening = _is_four_player_opening(obs, planets)
 
     for source in sorted(my_planets, key=lambda planet: (-planet.ships, planet.id)):
         reserve = _defense_reserve(source, enemy_planets, threat_profiles)
         profile = threat_profiles.get(source.id)
         threatened = bool(profile and profile.threatened)
         deficit = profile.deficit if profile else 0.0
+        reserve = _opening_reserve_adjustment(reserve, threatened, four_player_opening)
         available = int(source.ships - reserve)
         if available <= 0:
             _debug_log(source.id, reserve, threatened, deficit, None, "-", 0)
@@ -361,14 +399,24 @@ def agent(obs):
                 continue
 
             is_neutral = target.owner == -1
-            candidate_reserve = _reserve_with_attack_window(source, target, reserve, threatened, ships_needed)
+            candidate_reserve = _reserve_with_attack_window(
+                source,
+                target,
+                reserve,
+                threatened,
+                ships_needed,
+                four_player_opening,
+            )
             candidate_available = int(source.ships - candidate_reserve)
             if ships_needed > candidate_available:
                 continue
 
             if not is_neutral:
-                close_enough = eta <= 24
-                weak_enough = ships_needed <= max(12, int(candidate_available * 0.68))
+                close_enough = eta <= (18 if four_player_opening else 24)
+                weak_enough = ships_needed <= max(
+                    9 if four_player_opening else 12,
+                    int(candidate_available * (0.5 if four_player_opening else 0.68)),
+                )
                 if not (close_enough and weak_enough):
                     continue
 
@@ -381,6 +429,7 @@ def agent(obs):
                 is_neutral,
                 candidate_available,
                 threatened,
+                four_player_opening,
             )
             if score > best_score or (
                 math.isclose(score, best_score) and best_target is not None and target.id < best_target.id
