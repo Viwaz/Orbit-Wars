@@ -1,12 +1,10 @@
 """
-Orbit Wars v3.3 agent.
+Orbit Wars v3.4 agent.
 
-This version keeps the v3.2 defensive core and adds:
-- lighter reserves during the 4-player opening when planets are safe
-- stronger early neutral tempo in multiplayer games
-- delayed aggression in crowded openings unless an enemy punish is very cheap
-- predict target position and ships at fleet arrival
-- avoid over-committing by tracking planned launches per target
+This version keeps the v3.3 opening and pressure logic and adds:
+- conservative evacuation from clearly doomed planets
+- safer ship preservation into stronger owned planets
+- the same arrival-based targeting, reserves, and opening tempo heuristics
 """
 
 import math
@@ -34,6 +32,7 @@ FLEET_ETA_TOLERANCE = 1.5
 THREAT_HORIZON = 8.0
 MIN_POST_ATTACK_GARRISON = 8
 OPENING_STEPS_4P = 90
+MIN_DOOMED_GARRISON = 3
 
 
 @dataclass
@@ -54,6 +53,7 @@ class ThreatProfile:
     pressure: float
     deficit: float
     threatened: bool
+    doomed: bool
 
 
 def _distance(a: Planet, b: Planet) -> float:
@@ -205,12 +205,14 @@ def _evaluate_threats(
         pressure = enemy_inbound + _nearby_enemy_pressure(planet, enemy_planets)
         deficit = pressure - (future_ships + friendly_inbound)
         threatened = deficit > 0
+        doomed = deficit > max(10.0, future_ships * 0.55)
         profiles[planet.id] = ThreatProfile(
             enemy_inbound=enemy_inbound,
             friendly_inbound=friendly_inbound,
             pressure=pressure,
             deficit=deficit,
             threatened=threatened,
+            doomed=doomed,
         )
 
     return profiles
@@ -299,6 +301,7 @@ def _debug_log(
     source_id: int,
     reserve: int,
     threatened: bool,
+    doomed: bool,
     deficit: float,
     target_id: int | None,
     target_type: str,
@@ -308,9 +311,65 @@ def _debug_log(
         return
     print(
         f"src={source_id} reserve={reserve} threatened={int(threatened)} "
-        f"safe={int(not threatened)} deficit={max(0.0, deficit):.1f} "
+        f"doomed={int(doomed)} safe={int(not threatened)} deficit={max(0.0, deficit):.1f} "
         f"target={target_id if target_id is not None else '-'} type={target_type} ships={ships_sent}"
     )
+
+
+def _evacuation_target_score(
+    source: Planet,
+    target: Planet,
+    target_profile: ThreatProfile | None,
+) -> float:
+    target_deficit = target_profile.deficit if target_profile else 0.0
+    threat_bonus = 6.0 if not (target_profile and target_profile.threatened) else 0.0
+    value_bonus = target.production * 4.0
+    distance_penalty = _travel_time(source, target) * 1.4
+    deficit_penalty = max(0.0, target_deficit) * 2.0
+    return threat_bonus + value_bonus - distance_penalty - deficit_penalty
+
+
+def _best_evacuation_move(
+    source: Planet,
+    my_planets: List[Planet],
+    threat_profiles: Dict[int, ThreatProfile],
+    planned_support: Dict[int, int],
+    reserve: int,
+) -> tuple[int, float, int, int] | None:
+    source_profile = threat_profiles.get(source.id)
+    if not source_profile or not source_profile.doomed:
+        return None
+
+    best_target = None
+    best_score = float("-inf")
+
+    for target in my_planets:
+        if target.id == source.id:
+            continue
+
+        target_profile = threat_profiles.get(target.id)
+        if target_profile and target_profile.doomed:
+            continue
+
+        score = _evacuation_target_score(source, target, target_profile)
+        if score > best_score:
+            best_score = score
+            best_target = target
+
+    if best_target is None:
+        return None
+
+    already_planned = planned_support.get(best_target.id, 0)
+    ships_to_send = max(0, int(source.ships - min(MIN_DOOMED_GARRISON, reserve)))
+    if ships_to_send <= 0:
+        return None
+
+    ships_to_send = max(0, ships_to_send - already_planned)
+    if ships_to_send <= 0:
+        return None
+
+    angle = _angle_to_point(source.x, source.y, best_target.x, best_target.y)
+    return best_target.id, angle, ships_to_send, best_target.id
 
 
 def _target_score(
@@ -365,7 +424,7 @@ def agent(obs):
     enemy_fleets = [fleet for fleet in fleets if fleet.owner not in (-1, player)]
 
     moves = []
-    planned_capture: Dict[int, int] = {}
+    planned_ships: Dict[int, int] = {}
     planned_support: Dict[int, int] = {}
 
     if not my_planets or not targets:
@@ -378,11 +437,19 @@ def agent(obs):
         reserve = _defense_reserve(source, enemy_planets, threat_profiles)
         profile = threat_profiles.get(source.id)
         threatened = bool(profile and profile.threatened)
+        doomed = bool(profile and profile.doomed)
         deficit = profile.deficit if profile else 0.0
         reserve = _opening_reserve_adjustment(reserve, threatened, four_player_opening)
         available = int(source.ships - reserve)
         if available <= 0:
-            _debug_log(source.id, reserve, threatened, deficit, None, "-", 0)
+            evacuation = _best_evacuation_move(source, my_planets, threat_profiles, planned_support, reserve)
+            if evacuation is not None:
+                target_id, angle, ships_to_send, planned_id = evacuation
+                moves.append([source.id, angle, ships_to_send])
+                planned_support[planned_id] = planned_support.get(planned_id, 0) + ships_to_send
+                _debug_log(source.id, reserve, threatened, doomed, deficit, target_id, "O", ships_to_send)
+                continue
+            _debug_log(source.id, reserve, threatened, doomed, deficit, None, "-", 0)
             continue
 
         best_target = None
@@ -391,6 +458,14 @@ def agent(obs):
         best_angle = 0.0
         best_target_type = "-"
         best_reserve = reserve
+
+        evacuation = _best_evacuation_move(source, my_planets, threat_profiles, planned_support, reserve)
+        if evacuation is not None:
+            target_id, angle, ships_to_send, planned_id = evacuation
+            moves.append([source.id, angle, ships_to_send])
+            planned_support[planned_id] = planned_support.get(planned_id, 0) + ships_to_send
+            _debug_log(source.id, reserve, threatened, doomed, deficit, target_id, "O", ships_to_send)
+            continue
 
         for target in targets:
             already_planned = planned_ships.get(target.id, 0)
@@ -445,12 +520,12 @@ def agent(obs):
                 best_reserve = candidate_reserve
 
         if best_target is None:
-            _debug_log(source.id, reserve, threatened, deficit, None, "-", 0)
+            _debug_log(source.id, reserve, threatened, doomed, deficit, None, "-", 0)
             continue
 
         reserve = best_reserve
         moves.append([source.id, best_angle, best_ships])
         planned_ships[best_target.id] = planned_ships.get(best_target.id, 0) + best_ships
-        _debug_log(source.id, reserve, threatened, deficit, best_target.id, best_target_type, best_ships)
+        _debug_log(source.id, reserve, threatened, doomed, deficit, best_target.id, best_target_type, best_ships)
 
     return moves
