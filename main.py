@@ -1,10 +1,11 @@
 """
-Orbit Wars v2 rebuild agent.
+Orbit Wars v3.2 agent.
 
-This rebuild keeps the v2 timing-based targeting loop and adds:
+This version keeps the v2 rebuild defensive core and adds:
 - keep a defense reserve on each owned planet
 - increase reserve on planets under visible pressure
-- prefer neutral expansion over risky enemy attacks
+- punish weak nearby enemy planets more aggressively
+- relax reserves only for clearly favorable attack windows
 - predict target position and ships at fleet arrival
 - avoid over-committing by tracking planned launches per target
 """
@@ -32,6 +33,7 @@ BOARD_CENTER_Y = 50.0
 SHIP_SPEED_ESTIMATE = 6.0
 FLEET_ETA_TOLERANCE = 1.5
 THREAT_HORIZON = 8.0
+MIN_POST_ATTACK_GARRISON = 8
 
 
 @dataclass
@@ -145,6 +147,12 @@ def _predict_target_ships(target: Planet, eta: float) -> int:
     return int(math.ceil(target.ships + (target.production * eta)))
 
 
+def _target_eta_for_ships(target: Planet, eta: float) -> float:
+    if target.owner == -1:
+        return eta
+    return eta / SHIP_SPEED_ESTIMATE
+
+
 def _inbound_fleet_totals(
     target: Planet,
     eta: float,
@@ -223,12 +231,57 @@ def _defense_reserve(
     return reserve
 
 
-def _debug_log(source_id: int, reserve: int, threatened: bool, target_id: int | None, ships_sent: int) -> None:
+def _attack_window(
+    source: Planet,
+    target: Planet,
+    available: int,
+    ships_needed: int,
+    threatened: bool,
+) -> bool:
+    if threatened or target.owner == -1:
+        return False
+
+    eta = _travel_time(source, target)
+    if eta > 18:
+        return False
+
+    if ships_needed > max(12, int(available * 0.72)):
+        return False
+
+    return target.production >= 3 or ships_needed <= max(6, int(available * 0.45))
+
+
+def _reserve_with_attack_window(
+    source: Planet,
+    target: Planet,
+    base_reserve: int,
+    threatened: bool,
+    ships_needed: int,
+) -> int:
+    if not _attack_window(source, target, int(source.ships - base_reserve), ships_needed, threatened):
+        return base_reserve
+
+    relaxed_reserve = max(MIN_POST_ATTACK_GARRISON, base_reserve - 4)
+    if source.ships - ships_needed < relaxed_reserve:
+        return base_reserve
+    return relaxed_reserve
+
+
+def _debug_log(
+    source_id: int,
+    reserve: int,
+    threatened: bool,
+    deficit: float,
+    target_id: int | None,
+    target_type: str,
+    ships_sent: int,
+) -> None:
     if not DEBUG:
         return
     print(
         f"src={source_id} reserve={reserve} threatened={int(threatened)} "
-        f"target={target_id if target_id is not None else '-'} ships={ships_sent}"
+        f"safe={int(not threatened)} deficit={max(0.0, deficit):.1f} "
+        f"target={target_id if target_id is not None else '-'} type={target_type} ships={ships_sent}"
     )
 
 
@@ -239,12 +292,25 @@ def _target_score(
     predicted_y: float,
     ships_needed: int,
     is_neutral: bool,
+    available: int,
+    threatened: bool,
 ) -> float:
     distance = math.hypot(predicted_x - source.x, predicted_y - source.y)
     efficiency = target.production / max(ships_needed, 1)
     neutral_bonus = 8.0 if is_neutral else -3.0
     capture_bonus = 2.5 if ships_needed <= source.ships * 0.35 else 0.0
-    return neutral_bonus + (efficiency * 30.0) + capture_bonus - (distance * 0.45)
+    score = neutral_bonus + (efficiency * 30.0) + capture_bonus - (distance * 0.45)
+
+    if not is_neutral:
+        weak_now = ships_needed <= max(8, int(available * 0.4))
+        if _attack_window(source, target, available, ships_needed, threatened):
+            score += 10.0
+        if weak_now:
+            score += 4.0
+    else:
+        score -= 1.5
+
+    return score
 
 
 def agent(obs):
@@ -270,34 +336,52 @@ def agent(obs):
 
     for source in sorted(my_planets, key=lambda planet: (-planet.ships, planet.id)):
         reserve = _defense_reserve(source, enemy_planets, threat_profiles)
+        profile = threat_profiles.get(source.id)
+        threatened = bool(profile and profile.threatened)
+        deficit = profile.deficit if profile else 0.0
         available = int(source.ships - reserve)
         if available <= 0:
-            profile = threat_profiles.get(source.id)
-            _debug_log(source.id, reserve, bool(profile and profile.threatened), None, 0)
+            _debug_log(source.id, reserve, threatened, deficit, None, "-", 0)
             continue
 
         best_target = None
         best_score = float("-inf")
         best_ships = 0
         best_angle = 0.0
+        best_target_type = "-"
+        best_reserve = reserve
 
         for target in targets:
             already_planned = planned_ships.get(target.id, 0)
             eta = _travel_time(source, target)
             predicted_x, predicted_y = _predict_target_position(target, eta, angular_velocity)
-            predicted_ships = _predict_target_ships(target, eta)
+            predicted_ships = _predict_target_ships(target, _target_eta_for_ships(target, eta))
             ships_needed = int(predicted_ships + 1 - already_planned)
-            if ships_needed <= 0 or ships_needed > available:
+            if ships_needed <= 0:
                 continue
 
             is_neutral = target.owner == -1
+            candidate_reserve = _reserve_with_attack_window(source, target, reserve, threatened, ships_needed)
+            candidate_available = int(source.ships - candidate_reserve)
+            if ships_needed > candidate_available:
+                continue
+
             if not is_neutral:
-                close_enough = eta <= 22
-                weak_enough = ships_needed <= max(10, int(available * 0.55))
+                close_enough = eta <= 24
+                weak_enough = ships_needed <= max(12, int(candidate_available * 0.68))
                 if not (close_enough and weak_enough):
                     continue
 
-            score = _target_score(source, target, predicted_x, predicted_y, ships_needed, is_neutral)
+            score = _target_score(
+                source,
+                target,
+                predicted_x,
+                predicted_y,
+                ships_needed,
+                is_neutral,
+                candidate_available,
+                threatened,
+            )
             if score > best_score or (
                 math.isclose(score, best_score) and best_target is not None and target.id < best_target.id
             ):
@@ -305,15 +389,16 @@ def agent(obs):
                 best_score = score
                 best_ships = ships_needed
                 best_angle = _angle_to_point(source.x, source.y, predicted_x, predicted_y)
+                best_target_type = "N" if is_neutral else "E"
+                best_reserve = candidate_reserve
 
         if best_target is None:
-            profile = threat_profiles.get(source.id)
-            _debug_log(source.id, reserve, bool(profile and profile.threatened), None, 0)
+            _debug_log(source.id, reserve, threatened, deficit, None, "-", 0)
             continue
 
+        reserve = best_reserve
         moves.append([source.id, best_angle, best_ships])
         planned_ships[best_target.id] = planned_ships.get(best_target.id, 0) + best_ships
-        profile = threat_profiles.get(source.id)
-        _debug_log(source.id, reserve, bool(profile and profile.threatened), best_target.id, best_ships)
+        _debug_log(source.id, reserve, threatened, deficit, best_target.id, best_target_type, best_ships)
 
     return moves
